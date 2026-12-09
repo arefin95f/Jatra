@@ -337,6 +337,113 @@ function open_route_offers(string $origin, string $destination, string $date, st
     return $offers;
 }
 
+/**
+ * Bookable departures on a city pair during the current booking window.
+ *
+ * @return list<array{mode: string, date: string, minutes: int, fare: ?string, times: int, classes: list<string>}>
+ */
+function open_route_offers_window(
+    string $origin,
+    string $destination,
+    string $startDate,
+    string $endDate,
+    string $skipMode = '',
+    string $onlyMode = '',
+    string $classFilter = ''
+): array {
+    $sql = trip_sql() . " WHERE r.origin = ? AND r.destination = ? AND s.travel_date BETWEEN ? AND ?
+                          AND " . trip_bookable_sql();
+    $types = 'ssss';
+    $params = [$origin, $destination, $startDate, $endDate];
+    if ($onlyMode !== '') {
+        $sql .= ' AND r.mode = ?';
+        $types .= 's';
+        $params[] = clean_mode($onlyMode);
+    } elseif ($skipMode !== '') {
+        $sql .= ' AND r.mode <> ?';
+        $types .= 's';
+        $params[] = clean_mode($skipMode);
+    }
+
+    $byModeAndDate = [];
+    foreach (qall($sql, $types, $params) as $trip) {
+        $mode = (string) $trip['mode'];
+        if ($classFilter !== '' && $onlyMode !== '' && $mode === clean_mode($onlyMode)
+            && (string) $trip['cabin'] !== $classFilter) {
+            continue;
+        }
+        if (trip_has_left((string) $trip['travel_date'], (string) $trip['depart_time'])
+            || bookable_seats($trip) - (int) $trip['taken'] <= 0) {
+            continue;
+        }
+
+        $key = $mode . '|' . $trip['travel_date'];
+        if (!isset($byModeAndDate[$key])) {
+            $byModeAndDate[$key] = [
+                'mode' => $mode,
+                'date' => (string) $trip['travel_date'],
+                'minutes' => (int) $trip['duration_minutes'],
+                'fare' => $trip['fare'],
+                'times' => [],
+                'classes' => [],
+            ];
+        }
+        $offer = &$byModeAndDate[$key];
+        $offer['minutes'] = min($offer['minutes'], (int) $trip['duration_minutes']);
+        if ($trip['fare'] !== null && ($offer['fare'] === null || (float) $trip['fare'] < (float) $offer['fare'])) {
+            $offer['fare'] = $trip['fare'];
+        }
+        $offer['times'][(string) $trip['depart_time']] = true;
+        $offer['classes'][(string) $trip['cabin']] = true;
+        unset($offer);
+    }
+
+    $modeOrder = ['bus' => 0, 'train' => 1, 'plane' => 2];
+    $offers = [];
+    foreach ($byModeAndDate as $offer) {
+        $offer['times'] = count($offer['times']);
+        $offer['classes'] = array_values(array_filter(array_keys($offer['classes']), static fn (string $class): bool => $class !== ''));
+        $offers[] = $offer;
+    }
+    usort($offers, static fn (array $a, array $b): int => strcmp($a['date'], $b['date'])
+        ?: (($modeOrder[$a['mode']] ?? 9) <=> ($modeOrder[$b['mode']] ?? 9)));
+    return $offers;
+}
+
+function relevant_route_offers(array $offers, string $requestedDate): array
+{
+    $onRequestedDate = array_values(array_filter(
+        $offers,
+        static fn (array $offer): bool => $offer['date'] === $requestedDate
+    ));
+    if ($onRequestedDate) {
+        return $onRequestedDate;
+    }
+
+    $byMode = [];
+    foreach ($offers as $offer) {
+        $byMode[$offer['mode']][] = $offer;
+    }
+    $selected = [];
+    foreach ($byMode as $modeOffers) {
+        $laterDates = array_values(array_filter(
+            $modeOffers,
+            static fn (array $offer): bool => $offer['date'] > $requestedDate
+        ));
+        if ($laterDates) {
+            $nearestDate = min(array_column($laterDates, 'date'));
+        } else {
+            $nearestDate = max(array_column($modeOffers, 'date'));
+        }
+        foreach ($modeOffers as $offer) {
+            if ($offer['date'] === $nearestDate) {
+                $selected[] = $offer;
+            }
+        }
+    }
+    return $selected;
+}
+
 function trip_on_day_off(array $trip): bool
 {
     $dayOff = (int) ($trip['day_off'] ?? 0);

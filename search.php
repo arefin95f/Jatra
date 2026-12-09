@@ -10,8 +10,43 @@ $cityList = cities($mode);
 $error = '';
 $trips = [];
 $noun = ['bus' => 'bus', 'train' => 'train', 'plane' => 'flight'][$mode];
+$plural = ['bus' => 'buses', 'train' => 'trains', 'plane' => 'flights'][$mode];
 $placeHint = ['bus' => 'City or terminal', 'train' => 'City or station', 'plane' => 'City or airport'][$mode];
 $class = clean_cabin($mode, trim($_GET['class'] ?? ''));
+$offerOptions = static function (array $offers, bool $preserveClass = false, bool $showClasses = false) use (
+    $askedFrom,
+    $askedTo,
+    $mode,
+    $class
+): array {
+    $options = [];
+    foreach ($offers as $offer) {
+        $bits = [date_label((string) $offer['date']), duration_label((int) $offer['minutes'])];
+        if ($offer['fare'] !== null) {
+            $bits[] = 'from ' . money($offer['fare']);
+        }
+        if ($showClasses && $offer['classes']) {
+            $bits[] = implode(', ', $offer['classes']);
+        }
+        $times = (int) $offer['times'];
+        $bits[] = $times === 1 ? '1 departure' : $times . ' departures';
+        $href = 'search.php?mode=' . urlencode((string) $offer['mode'])
+            . '&from=' . urlencode($askedFrom)
+            . '&to=' . urlencode($askedTo)
+            . '&date=' . urlencode((string) $offer['date']);
+        if ($preserveClass && $offer['mode'] === $mode && $class !== '') {
+            $href .= '&class=' . urlencode($class);
+        }
+        $options[] = [
+            'mode' => $offer['mode'],
+            'date' => (string) $offer['date'],
+            'label' => $askedFrom . ' → ' . $askedTo,
+            'meta' => implode(' · ', $bits),
+            'href' => $href,
+        ];
+    }
+    return $options;
+};
 $from = in_array($askedFrom, $cityList, true) ? $askedFrom : '';
 $to = in_array($askedTo, $cityList, true) ? $askedTo : '';
 $missed = [];
@@ -24,49 +59,53 @@ if ($askedTo !== '' && $to === '') {
 $gap = null;
 if ($missed) {
     $pair = $askedFrom !== '' && $askedTo !== '' && strcasecmp($askedFrom, $askedTo) !== 0;
-    $plural = ['bus' => 'buses', 'train' => 'trains', 'plane' => 'flights'][$mode];
     $options = [];
     if ($pair) {
-        $choices = open_route_offers($askedFrom, $askedTo, $dateShown, $mode);
-        foreach ($choices as $choice) {
-            $bits = [duration_label((int) $choice['minutes'])];
-            if ($choice['fare'] !== null) {
-                $bits[] = 'from ' . money($choice['fare']);
-            }
-            $times = (int) $choice['times'];
-            $bits[] = $times === 1 ? '1 departure' : $times . ' departures';
-            $options[] = [
-                'mode' => $choice['mode'],
-                'label' => $askedFrom . ' → ' . $askedTo,
-                'meta' => implode(' · ', $bits),
-                'href' => 'search.php?mode=' . urlencode($choice['mode'])
-                    . '&from=' . urlencode($askedFrom)
-                    . '&to=' . urlencode($askedTo)
-                    . '&date=' . urlencode($dateShown),
-            ];
-        }
+        $choices = open_route_offers_window($askedFrom, $askedTo, $appToday, $bookingHorizon, $mode);
+        $choices = relevant_route_offers($choices, $dateShown);
+        $options = $offerOptions($choices);
         $fromHub = nearest_airport($askedFrom);
         $toHub = nearest_airport($askedTo);
         $sameFlight = $fromHub && $toHub && $fromHub['city'] === $askedFrom && $toHub['city'] === $askedTo;
         if ($fromHub && $toHub && $fromHub['city'] !== $toHub['city'] && !$sameFlight) {
-            $flights = open_route_offers($fromHub['city'], $toHub['city'], $dateShown, '', 'plane');
-            $flight = $flights[0] ?? null;
-            if ($flight && (int) $flight['times'] > 0) {
-                $bits = ['Nearest airports, ' . $fromHub['code'] . ' to ' . $toHub['code'], duration_label((int) $flight['minutes'])];
+            $flights = open_route_offers_window(
+                $fromHub['city'],
+                $toHub['city'],
+                $appToday,
+                $bookingHorizon,
+                '',
+                'plane'
+            );
+            $flights = relevant_route_offers($flights, $dateShown);
+            foreach ($flights as $flight) {
+                $bits = [
+                    date_label((string) $flight['date']),
+                    'Nearest airports, ' . $fromHub['code'] . ' to ' . $toHub['code'],
+                    duration_label((int) $flight['minutes']),
+                ];
                 if ($flight['fare'] !== null) {
                     $bits[] = 'from ' . money($flight['fare']);
                 }
+                $times = (int) $flight['times'];
+                $bits[] = $times === 1 ? '1 departure' : $times . ' departures';
                 $options[] = [
                     'mode' => 'plane',
+                    'date' => (string) $flight['date'],
                     'label' => $fromHub['city'] . ' → ' . $toHub['city'],
                     'meta' => implode(' · ', $bits),
                     'href' => 'search.php?mode=plane'
                         . '&from=' . urlencode($fromHub['city'])
                         . '&to=' . urlencode($toHub['city'])
-                        . '&date=' . urlencode($dateShown),
+                        . '&date=' . urlencode((string) $flight['date']),
                 ];
             }
         }
+        $optionsTitle = $options && !array_filter(
+            $options,
+            static fn (array $option): bool => $option['date'] !== $dateShown
+        )
+            ? 'Other ways on ' . date_label($dateShown)
+            : 'Closest available alternatives';
     }
     if ($pair && count($missed) === 2 && $mode === 'plane') {
         $lead = $askedFrom . ' and ' . $askedTo . ' have no airport.';
@@ -94,6 +133,7 @@ if ($missed) {
         'date' => date_label($dateShown),
         'pair' => $pair,
         'options' => $options,
+        'optionsTitle' => $optionsTitle ?? 'Other ways in the next 7 days',
     ];
 } elseif ($from !== '' && strcasecmp($from, $to) === 0) {
     $to = '';
@@ -118,6 +158,76 @@ if ($error === '' && $from !== '' && $to !== '') {
             $trips,
             static fn (array $trip): bool => !trip_has_left((string) $trip['travel_date'], (string) $trip['depart_time'])
         ));
+    }
+}
+
+if ($error === '' && !$trips && $from !== '' && $to !== '') {
+    $sameModeOffers = open_route_offers_window(
+        $from,
+        $to,
+        $appToday,
+        $bookingHorizon,
+        '',
+        $mode,
+        $class
+    );
+    if ($sameModeOffers) {
+        $sameModeOffers = relevant_route_offers($sameModeOffers, $dateShown);
+        $availableDate = (string) $sameModeOffers[0]['date'];
+        $gap = [
+            'title' => 'No ' . $plural . ' on ' . date_label($dateShown),
+            'lead' => ($availableDate > $dateShown ? 'The next' : 'The closest')
+                . ' available ' . $noun . ' is on ' . date_label($availableDate) . '.',
+            'pair' => true,
+            'options' => $offerOptions($sameModeOffers, $class !== ''),
+            'optionsTitle' => $class !== '' ? 'Available in this class' : 'Available departure',
+        ];
+    } elseif ($class !== '') {
+        $otherClassOffers = open_route_offers_window($from, $to, $appToday, $bookingHorizon, '', $mode);
+        if ($otherClassOffers) {
+            $otherClassOffers = relevant_route_offers($otherClassOffers, $dateShown);
+            $availableDate = (string) $otherClassOffers[0]['date'];
+            $gap = [
+                'title' => 'No ' . $class . ' ' . $plural . ' available',
+                'lead' => 'Other classes have bookable departures on '
+                    . ($availableDate === $dateShown ? 'the selected date.' : date_label($availableDate) . '.'),
+                'pair' => true,
+                'options' => $offerOptions($otherClassOffers, false, true),
+                'optionsTitle' => $availableDate === $dateShown
+                    ? 'Available in other classes'
+                    : 'Closest available alternatives',
+            ];
+        }
+    }
+
+    if ($gap === null) {
+        $otherModeOffers = open_route_offers_window($from, $to, $appToday, $bookingHorizon, $mode);
+        if ($otherModeOffers) {
+            $otherModeOffers = relevant_route_offers($otherModeOffers, $dateShown);
+            $onSelectedDate = count(array_filter(
+                $otherModeOffers,
+                static fn (array $offer): bool => $offer['date'] === $dateShown
+            )) === count($otherModeOffers);
+            $gap = [
+                'title' => 'No ' . $plural . ' on ' . date_label($dateShown),
+                'lead' => $onSelectedDate
+                    ? 'These other travel modes have bookable departures on the selected date.'
+                    : 'No other mode has a departure on the selected date. Here are the closest available alternatives.',
+                'pair' => true,
+                'options' => $offerOptions($otherModeOffers),
+                'optionsTitle' => $onSelectedDate
+                    ? 'Other ways on ' . date_label($dateShown)
+                    : 'Closest available alternatives',
+            ];
+        } else {
+            $gap = [
+                'title' => 'No trips available for this route',
+                'lead' => 'No bookable departures were found in any travel mode during the next 7 days. Try a different route.',
+                'pair' => false,
+                'options' => [],
+                'optionsTitle' => '',
+            ];
+        }
     }
 }
 
@@ -162,7 +272,7 @@ require __DIR__ . '/includes/header.php';
         <p><?= e($gap['lead']) ?></p>
       </div>
       <?php if ($gap['options']): ?>
-        <p class="route-gap-kicker">Other ways on <?= e($gap['date']) ?></p>
+        <p class="route-gap-kicker"><?= e($gap['optionsTitle']) ?></p>
         <div class="route-options">
           <?php foreach ($gap['options'] as $option): ?>
             <a class="route-option" href="<?= e($option['href']) ?>">
@@ -176,7 +286,9 @@ require __DIR__ . '/includes/header.php';
           <?php endforeach; ?>
         </div>
       <?php elseif ($gap['pair']): ?>
-        <p>Try another date or another pair of cities.</p>
+        <p><?= $missed
+            ? 'No other-mode departures were found in this booking window. Try another date or another pair of cities.'
+            : 'Try a different route or check again later.' ?></p>
       <?php endif; ?>
     </div>
   <?php elseif ($from !== ''): ?>
@@ -219,8 +331,8 @@ require __DIR__ . '/includes/header.php';
       <?php endif; ?>
     </article>
   <?php endforeach; ?>
-  <?php if ($from !== '' && !$error && !$trips): ?>
-    <div class="empty">No trips are available for this date<?= $class !== '' ? ' in ' . e($class) : '' ?>. Try another date or travel class.</div>
+  <?php if ($from !== '' && !$error && !$trips && !$gap): ?>
+    <div class="empty">No trips are available for this date<?= $class !== '' ? ' in ' . e($class) : '' ?>.</div>
   <?php endif; ?>
 </div>
 <?php require __DIR__ . '/includes/footer.php'; ?>
